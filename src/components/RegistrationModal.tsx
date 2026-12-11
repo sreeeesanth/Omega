@@ -1,0 +1,645 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+
+import { apiUrl } from "@/lib/api";
+
+type RegistrationModalProps = {
+  eventTitle: string;
+  passTitle: string;
+  onClose: () => void;
+};
+
+type RegistrationResponse = {
+  id: string;
+  paymentStatus: string;
+  googleFormUrl: string;
+  paymentQrValue: string;
+  whatsappGroupUrl: string;
+  registration: {
+    teamName: string;
+    name: string;
+    mail: string;
+    eventTitle: string;
+    passTitle: string;
+    memberCount: number;
+  };
+};
+
+type Phase =
+  | "form"
+  | "submitting"
+  | "qr"
+  | "transaction"
+  | "saving"
+  | "success";
+
+type MemberField =
+  | "name"
+  | "mobileNumber"
+  | "mail"
+  | "department"
+  | "college"
+  | "rasId"
+  | "ieeeId";
+type MemberInput = Record<MemberField, string>;
+
+const TEAM_SIZE = 3;
+const EMPTY_MEMBER: MemberInput = {
+  name: "",
+  mobileNumber: "",
+  mail: "",
+  department: "",
+  college: "",
+  rasId: "",
+  ieeeId: "",
+};
+const TRANSACTION_ID_RE = /^[A-Za-z0-9._/-]{4,100}$/;
+
+function memberHasContent(member: MemberInput) {
+  return Boolean(
+    member.name.trim() ||
+    member.mobileNumber.trim() ||
+    member.mail.trim() ||
+    member.department.trim() ||
+    member.college.trim() ||
+    member.rasId.trim() ||
+    member.ieeeId.trim(),
+  );
+}
+
+export function RegistrationModal({
+  eventTitle,
+  passTitle,
+  onClose,
+}: RegistrationModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const [phase, setPhase] = useState<Phase>("form");
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<RegistrationResponse | null>(null);
+  const [teamName, setTeamName] = useState("");
+  const [transactionId, setTransactionId] = useState("");
+  const [members, setMembers] = useState<MemberInput[]>(() =>
+    Array.from({ length: TEAM_SIZE }, () => ({ ...EMPTY_MEMBER })),
+  );
+
+  const isSaving = phase === "saving";
+  const isSubmitting = phase === "submitting" || isSaving;
+  const fieldsDisabled = isSubmitting || phase === "success";
+  const membershipField =
+    passTitle === "RAS" ? "rasId" : passTitle === "IEEE" ? "ieeeId" : null;
+  const membershipLabel =
+    passTitle === "RAS"
+      ? "RAS membership ID"
+      : passTitle === "IEEE"
+        ? "IEEE membership ID"
+        : null;
+  const hasMembershipId =
+    !membershipField ||
+    members.some((member) => member[membershipField].trim());
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+        return;
+      }
+
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = dialog.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), input:not([disabled]), select, a[href]",
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = overflow;
+      previous?.focus();
+    };
+  }, [onClose]);
+
+  function updateMember(index: number, field: MemberField, value: string) {
+    setMembers((current) =>
+      current.map((member, memberIndex) =>
+        memberIndex === index ? { ...member, [field]: value } : member,
+      ),
+    );
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (fieldsDisabled) return;
+
+    setError("");
+
+    if (!hasMembershipId) {
+      setError(`At least one team member must provide a ${membershipLabel}.`);
+      return;
+    }
+
+    const formData = new FormData(event.currentTarget);
+    const payload = {
+      teamName: teamName.trim(),
+      members: members.map((member) => ({
+        name: member.name.trim(),
+        mobileNumber: member.mobileNumber.trim(),
+        mail: member.mail.trim(),
+        department: member.department.trim(),
+        college: member.college.trim(),
+        rasId: member.rasId.trim(),
+        ieeeId: member.ieeeId.trim(),
+      })),
+      ambassadorCode: String(formData.get("ambassadorCode") ?? "").trim(),
+      eventTitle,
+      passTitle,
+    };
+
+    setPhase("submitting");
+
+    try {
+      const response = await fetch(apiUrl("/api/register"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        const fieldError = body?.fields
+          ? Object.values(body.fields)[0]
+          : undefined;
+        const message =
+          typeof fieldError === "string" ? fieldError : body?.error;
+        throw new Error(
+          typeof message === "string"
+            ? message
+            : "Registration failed. Please try again.",
+        );
+      }
+
+      const next = body as RegistrationResponse;
+      setResult(next);
+      setPhase("qr");
+    } catch (caught) {
+      setPhase("form");
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "Registration failed. Please try again.",
+      );
+    }
+  }
+
+  async function handleTransactionSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!result || isSaving) return;
+
+    setError("");
+    const value = transactionId.trim();
+
+    if (!TRANSACTION_ID_RE.test(value)) {
+      setError(
+        "Enter a valid transaction ID (4–100 letters, numbers, or . _ / -).",
+      );
+      return;
+    }
+
+    setPhase("saving");
+
+    try {
+      const response = await fetch(
+        apiUrl(`/api/registrations/${result.id}/transaction`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ transactionId: value }),
+        },
+      );
+      const body = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        const fieldError = body?.fields
+          ? Object.values(body.fields)[0]
+          : undefined;
+        const message =
+          typeof fieldError === "string" ? fieldError : body?.error;
+        throw new Error(
+          typeof message === "string"
+            ? message
+            : "Could not submit your transaction ID. Please try again.",
+        );
+      }
+
+      setTransactionId(value);
+      setResult((current) =>
+        current
+          ? {
+              ...current,
+              whatsappGroupUrl:
+                typeof body?.whatsappGroupUrl === "string" &&
+                body.whatsappGroupUrl
+                  ? body.whatsappGroupUrl
+                  : current.whatsappGroupUrl,
+            }
+          : current,
+      );
+      setPhase("success");
+    } catch (caught) {
+      setPhase("transaction");
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "Could not submit your transaction ID. Please try again.",
+      );
+    }
+  }
+
+  const headline =
+    phase === "success"
+      ? "You're in."
+      : phase === "qr"
+        ? "Scan & pay."
+        : phase === "transaction" || phase === "saving"
+          ? "Confirm your payment."
+          : "Secure your pass.";
+
+  return (
+    <div
+      className="registration-modal"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="registration-modal__window"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="registration-modal-title"
+        ref={dialogRef}
+      >
+        <button
+          className="registration-modal__close"
+          type="button"
+          onClick={onClose}
+          ref={closeRef}
+          aria-label="Close registration form"
+        >
+          ×
+        </button>
+
+        <div
+          className={`registration-modal__content${
+            result ? " has-payment" : ""
+          }`}
+        >
+          <div className="registration-modal__intro">
+            <p className="eyebrow">
+              REGISTRATION / {eventTitle} / {passTitle}
+            </p>
+            <h2 id="registration-modal-title">{headline}</h2>
+            {phase === "form" && (
+              <p>
+                Enter your team name and member details below. Each team can
+                consist of 1 to 3 members. Member 1 must be the Team Leader,
+                while Members 2 and 3 are optional. Please ensure all required
+                fields are completed before proceeding.
+              </p>
+            )}
+            {phase === "qr" && (
+              <p>
+                Open the payment link to complete your payment. Keep the
+                transaction ID or reference number from your payment receipt
+                handy, then click next.
+              </p>
+            )}
+            {(phase === "transaction" || phase === "saving") && (
+              <p>
+                Enter the transaction ID from your payment receipt. Our team
+                will verify it before issuing your ticket.
+              </p>
+            )}
+            {phase === "success" && (
+              <p>
+                Your transaction ID has been received. Join the WhatsApp group
+                for event updates — your ticket QR will be emailed once the
+                organizers confirm your payment.
+              </p>
+            )}
+          </div>
+
+          {result && phase !== "form" && phase !== "submitting" && (
+            <p className="registration-modal__ref">
+              TEAM: {result.registration.teamName} · ID: {result.id} · STATUS:{" "}
+              {result.paymentStatus}
+            </p>
+          )}
+
+          {result && phase === "qr" && (
+            <div className="registration-modal__payment">
+              <div className="registration-modal__payment-details">
+                <p className="eyebrow">
+                  PAYMENT / {result.registration.eventTitle} /{" "}
+                  {result.registration.passTitle}
+                </p>
+                <p>
+                  Open the payment link and pay the pass amount. After paying,
+                  tap next and submit the transaction ID shown in your receipt.
+                </p>
+                <p>
+                  Your pass will be confirmed after the organizers verify your
+                  payment. The ticket QR will be emailed to you and available on
+                  the ticket page.
+                </p>
+              </div>
+              <div className="registration-modal__form-link">
+                <a href={result.googleFormUrl} target="_blank" rel="noreferrer">
+                  Open payment link ↗
+                </a>
+              </div>
+              <div className="registration-modal__actions">
+                <button
+                  className="registration-form__submit"
+                  type="button"
+                  onClick={() => {
+                    setError("");
+                    setPhase("transaction");
+                  }}
+                >
+                  Next: enter transaction ID ↗
+                </button>
+              </div>
+            </div>
+          )}
+
+          {result && (phase === "transaction" || phase === "saving") && (
+            <form
+              className="registration-form registration-form--transaction"
+              onSubmit={handleTransactionSubmit}
+            >
+              <label className="registration-form__team-name">
+                Transaction ID
+                <input
+                  type="text"
+                  value={transactionId}
+                  onChange={(event) => setTransactionId(event.target.value)}
+                  minLength={4}
+                  maxLength={100}
+                  pattern="[A-Za-z0-9._/-]{4,100}"
+                  title="Enter the transaction ID from your payment receipt"
+                  placeholder="e.g. 123456789012"
+                  required
+                  autoComplete="off"
+                  disabled={isSaving}
+                  autoFocus
+                />
+              </label>
+
+              {error && (
+                <p className="registration-form__error" role="alert">
+                  {error}
+                </p>
+              )}
+
+              <button
+                className="registration-form__submit"
+                type="submit"
+                disabled={isSaving}
+              >
+                {isSaving ? "Submitting…" : "Submit transaction ID ↗"}
+              </button>
+            </form>
+          )}
+
+          {result && phase === "success" && (
+            <div className="registration-modal__payment">
+              <div className="registration-modal__payment-details">
+                <p className="eyebrow">
+                  PAYMENT SUBMITTED / {result.registration.eventTitle} /{" "}
+                  {result.registration.passTitle}
+                </p>
+                <p>
+                  We have received your transaction ID. Keep your registration
+                  ID safe — you will need it for verification.
+                </p>
+                <p className="registration-modal__ref">
+                  TRANSACTION ID: {transactionId}
+                </p>
+              </div>
+              <div className="registration-modal__form-link">
+                <a
+                  href={result.whatsappGroupUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Join WhatsApp group ↗
+                </a>
+              </div>
+            </div>
+          )}
+
+          {!result && (
+            <>
+              <form className="registration-form" onSubmit={handleSubmit}>
+                <label className="registration-form__team-name">
+                  Team name
+                  <input
+                    type="text"
+                    value={teamName}
+                    onChange={(event) => setTeamName(event.target.value)}
+                    maxLength={255}
+                    required
+                    autoComplete="organization"
+                    placeholder="Your team name"
+                    disabled={fieldsDisabled}
+                  />
+                </label>
+
+                {membershipLabel && (
+                  <p className="registration-form__hint">
+                    At least one team member must provide a {membershipLabel}.
+                    Leave it blank for everyone else.
+                  </p>
+                )}
+
+                {members.map((member, index) => {
+                  const isLeader = index === 0;
+                  const isRequired = isLeader || memberHasContent(member);
+
+                  return (
+                    <fieldset
+                      className={`registration-team-member${
+                        isLeader ? " registration-team-member--leader" : ""
+                      }`}
+                      key={index}
+                    >
+                      <legend>
+                        {isLeader
+                          ? "Team leader / Member 1"
+                          : `Team member ${index + 1}`}
+                        <span>{isLeader ? "required" : "optional"}</span>
+                      </legend>
+                      <div className="registration-team-member__fields">
+                        <label className="registration-team-member__field--third">
+                          Name
+                          <input
+                            type="text"
+                            value={member.name}
+                            onChange={(event) =>
+                              updateMember(index, "name", event.target.value)
+                            }
+                            maxLength={255}
+                            required={isRequired}
+                            autoComplete={isLeader ? "name" : "off"}
+                            disabled={fieldsDisabled}
+                          />
+                        </label>
+                        <label className="registration-team-member__field--third">
+                          Mobile number
+                          <input
+                            type="tel"
+                            inputMode="numeric"
+                            pattern="[0-9]{10}"
+                            maxLength={10}
+                            value={member.mobileNumber}
+                            onChange={(event) =>
+                              updateMember(
+                                index,
+                                "mobileNumber",
+                                event.target.value,
+                              )
+                            }
+                            required={isRequired}
+                            title="Enter a 10 digit mobile number"
+                            autoComplete={isLeader ? "tel" : "off"}
+                            disabled={fieldsDisabled}
+                          />
+                        </label>
+                        <label className="registration-team-member__field--third">
+                          Mail
+                          <input
+                            type="email"
+                            pattern="[a-zA-Z0-9._%+-]+@gmail\.com"
+                            maxLength={255}
+                            value={member.mail}
+                            onChange={(event) =>
+                              updateMember(index, "mail", event.target.value)
+                            }
+                            required={isRequired}
+                            title="Use a Gmail address ending in @gmail.com"
+                            autoComplete={isLeader ? "email" : "off"}
+                            disabled={fieldsDisabled}
+                          />
+                        </label>
+                        <label className="registration-team-member__field--half">
+                          Department
+                          <input
+                            type="text"
+                            value={member.department}
+                            onChange={(event) =>
+                              updateMember(
+                                index,
+                                "department",
+                                event.target.value,
+                              )
+                            }
+                            maxLength={255}
+                            required={isRequired}
+                            autoComplete="off"
+                            disabled={fieldsDisabled}
+                          />
+                        </label>
+                        <label className="registration-team-member__field--half">
+                          College
+                          <input
+                            type="text"
+                            value={member.college}
+                            onChange={(event) =>
+                              updateMember(index, "college", event.target.value)
+                            }
+                            maxLength={255}
+                            required={isRequired}
+                            autoComplete={isLeader ? "organization" : "off"}
+                            disabled={fieldsDisabled}
+                          />
+                        </label>
+                        {membershipField && membershipLabel && (
+                          <label className="registration-team-member__field--full">
+                            {membershipLabel}
+                            <input
+                              type="text"
+                              value={member[membershipField]}
+                              onChange={(event) =>
+                                updateMember(
+                                  index,
+                                  membershipField,
+                                  event.target.value,
+                                )
+                              }
+                              maxLength={100}
+                              placeholder={membershipLabel}
+                              autoComplete="off"
+                              disabled={fieldsDisabled}
+                            />
+                          </label>
+                        )}
+                      </div>
+                    </fieldset>
+                  );
+                })}
+
+                <label>
+                  Ambassador code <span>(optional)</span>
+                  <input
+                    name="ambassadorCode"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    maxLength={6}
+                    title="Enter a 6 digit ambassador code"
+                    disabled={fieldsDisabled}
+                  />
+                </label>
+
+                {error && (
+                  <p className="registration-form__error" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                <button
+                  className="registration-form__submit"
+                  type="submit"
+                  disabled={fieldsDisabled}
+                >
+                  {phase === "submitting"
+                    ? "Saving details…"
+                    : "Continue to payment ↗"}
+                </button>
+              </form>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default RegistrationModal;
